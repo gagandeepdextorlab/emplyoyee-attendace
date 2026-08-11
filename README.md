@@ -29,10 +29,10 @@ This folder holds the face-attendance side of the CRM:
 ## Components
 
 | File            | Purpose                                                        |
-|-----------------|----------------------------------------------------------------|
-| `app.py`        | Streamlit UI — Mark Attendance + Attendance History            |
+|-----------------|----------------------------------------------------------------|| `app.py`        | Streamlit UI — Mark Attendance + Attendance History            |
 | `face_api.py`   | Flask API — receives face registrations from the CRM (port 5001) |
-| `face_core.py`  | Shared helpers (models, DB, CRM calls) used by both            |
+| `face_core.py`  | Shared helpers (models, DB, CRM calls) used by both              |
+| `autocapture/`  | Build-free Streamlit component — auto-captures ONE webcam photo (2 s after the camera is streaming) and returns it to Python |
 
 ## Setup
 
@@ -84,11 +84,16 @@ This folder holds the face-attendance side of the CRM:
    source of truth for the photo; re-registering the same photo reuses the copy already
    stored in the database (same photo is decided by file size, so a genuinely new photo
    is still downloaded).
-5. Once registered, the employee captures their face on **Mark Attendance** in the
-   Streamlit app. **The face itself drives both check-in and check-out** — there are no
-   manual buttons: not checked in yet → the capture checks them in; already checked in
-   → capturing again checks them out. Attendance is recorded **in the CRM only** (shown
-   in the CRM dashboard's Attendance tab) — no face photo is stored for marking.
+5. Once registered, the employee opens **Mark Attendance** in the Streamlit app and the
+   photo is **captured automatically**: the webcam starts, waits until it is actually
+   streaming, then takes one photo after a 2-second countdown — no button click needed.
+   **The face itself drives both check-in and check-out**: not checked in yet → the
+   capture checks them in; already checked in → tap **“Capture again to check out”**
+   (or just reopen the app) for a fresh capture. If the app was opened from the CRM
+   dashboard, it bounces the employee back there automatically after a successful
+   check-in / check-out (the `?redirect=` parameter the frontend sends). Attendance is
+   recorded **in the CRM only** (shown in the CRM dashboard's Attendance tab) — no face
+   photo is stored for marking.
 6. The **Attendance History** shown in the CRM dashboard comes from the CRM's own
    attendance records.
 
