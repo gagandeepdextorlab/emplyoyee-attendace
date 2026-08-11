@@ -157,6 +157,33 @@ st.markdown(f"""
 # """, unsafe_allow_html=True)
 
 # --------------------------- MODELS & DB ---------------------------
+if not MONGO_URI:
+    # Friendly setup screen for deployed Spaces (Hugging Face, Docker, ...)
+    # instead of a raw MongoClient(None) crash.
+    st.markdown(
+        '<div class="status-box" style="background:#FEE2E2; color:#991B1B;">'
+        "❌ <b>MONGO_URI is not set.</b><br>"
+        "Set the <code>MONGO_URI</code>, <code>CRM_API_URL</code> and "
+        "<code>CRM_FACE_API_KEY</code> secrets in your deployment "
+        "(Hugging Face Spaces → Settings → Variables and secrets) and restart "
+        "the app.</div>",
+        unsafe_allow_html=True,
+    )
+    st.stop()
+
+# Soft warning for deployments (Hugging Face, Docker, ...): if CRM_API_URL was
+# left at the localhost default the app runs but every check-in / check-out
+# fails with "CRM unreachable". Warn early instead of letting users debug that.
+if "localhost" in fc.CRM_API_URL:
+    st.markdown(
+        '<div class="status-box" style="background:#FEF3C7; color:#92400E;">'
+        "⚠️ <b>CRM_API_URL points to localhost.</b><br>"
+        "Check-in / check-out will fail from a deployed Space unless you set the "
+        "<code>CRM_API_URL</code> secret to your publicly reachable CRM backend "
+        "and restart.</div>",
+        unsafe_allow_html=True,
+    )
+
 @st.cache_resource
 def get_mongo_client(uri: str):
     return MongoClient(uri)
@@ -170,11 +197,18 @@ try:
 except Exception:
     pass
 
-device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-mtcnn = MTCNN(image_size=160, margin=0, min_face_size=20,
-              thresholds=[0.6, 0.7, 0.7], factor=0.709, post_process=True,
-              device=device, keep_all=True)
-resnet = InceptionResnetV1(pretrained='vggface2').eval().to(device)
+@st.cache_resource
+def get_face_models():
+    """Load MTCNN + FaceNet once per session (they are heavy and re-creating
+    them on every Streamlit rerun is very slow on CPU-only Spaces)."""
+    device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+    mtcnn = MTCNN(image_size=160, margin=0, min_face_size=20,
+                  thresholds=[0.6, 0.7, 0.7], factor=0.709, post_process=True,
+                  device=device, keep_all=True)
+    resnet = InceptionResnetV1(pretrained='vggface2').eval().to(device)
+    return device, mtcnn, resnet
+
+device, mtcnn, resnet = get_face_models()
 
 def pil_from_bgr(frame_bgr):
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)

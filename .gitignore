@@ -113,6 +113,9 @@ ENV/
 env.bak/
 venv.bak/
 
+# Local face photos (never commit these — faces are stored in MongoDB)
+employee_images/
+
 # Spyder project settings
 .spyderproject
 .spyproject

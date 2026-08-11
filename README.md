@@ -1,3 +1,16 @@
+---
+title: Face Attendance
+short_description: Face-based check-in / check-out attendance for the CRM. Capture your face with the camera to mark attendance.
+emoji: 👤
+colorFrom: red
+colorTo: red
+sdk: streamlit
+sdk_version: "1.52.1"
+app_file: app.py
+python_version: "3.11"
+pinned: false
+---
+
 # Face Attendance System (Python)
 
 This folder holds the face-attendance side of the CRM:
@@ -97,3 +110,66 @@ This folder holds the face-attendance side of the CRM:
   models once); subsequent ones are instant.
 - On the Next.js Attendance tab there is a **"Check in with face"** button that opens
   the Streamlit app (URL configurable via `NEXT_PUBLIC_FACE_ATTENDANCE_URL`).
+
+## Deploy to Hugging Face Spaces
+
+This app is ready to run as a **Streamlit Space** on Hugging Face. The `README.md`
+frontmatter above already configures the Space (SDK, entry file, theme colors).
+
+### 1. Create the Space
+
+1. Go to <https://huggingface.co/new-space> and pick:
+   - **Space name**: e.g. `face-attendance`
+   - **License**: whatever fits your project
+   - **SDK**: Streamlit
+2. Create the Space, then push this `attendance/` folder to it:
+   ```
+   cd attendance
+   git remote add hf https://huggingface.co/spaces/<your-username>/<space-name>
+   git push hf main
+   ```
+   The `.pth`/`.caffemodel` anti-spoof model files in `resources/` are already
+   tracked in git and will be uploaded with the code.
+
+### 2. Set the secrets (required)
+
+The app reads its configuration from **environment variables** — on Hugging Face
+set them as **secrets**: Space → **Settings** → **Variables and secrets** →
+**New secret** (or via `huggingface-cli`):
+
+| Secret           | Example                          | Purpose                                        |
+|------------------|----------------------------------|------------------------------------------------|
+| `MONGO_URI`      | `mongodb+srv://...`              | MongoDB connection string (required)          |
+| `DB_NAME`        | *copy from your local `.env`*    | Database holding the `employees` collection. **Use the same value as your local `.env`** (default: `attendance_system`) — a different name means the Space queries an empty collection. |
+| `CRM_API_URL`    | `https://your-crm-backend.com`   | Public URL of the Node.js CRM backend         |
+| `CRM_FACE_API_KEY` | (long random string)           | Must match `FACE_ATTENDANCE_API_KEY` in the backend's `.env` |
+
+> **Important**: for the face check-in / check-out calls to work from the Space,
+> the CRM backend (`CRM_API_URL`) must be **publicly reachable** (deployed on
+> Render/Railway/etc.), not `http://localhost:5000`.
+>
+> `MONGO_URI` should be a **publicly reachable** MongoDB (e.g. MongoDB Atlas)
+> with your network IP allow-list opened to the internet, since the Space can't
+> see your home network.
+
+If a secret is missing, the app shows a friendly "configure secrets" message
+instead of crashing — no code change needed.
+
+### 3. Point the CRM / frontend at the Space
+
+Once the Space is live at `https://<your-username>-<space-name>.hf.space`, set
+`NEXT_PUBLIC_FACE_ATTENDANCE_URL` in the Next.js frontend to that URL so the
+"Check in with face" buttons open the hosted app.
+
+### Notes for Hugging Face
+
+- **Cold start**: the first page load after the Space sleeps takes a while —
+  Streamlit downloads the MTCNN + FaceNet weights (cached under `~/.cache/torch`)
+  and loads them on CPU. The Space then keeps them warm while it is running.
+- **CPU only**: the Space hardware has no GPU; recognition is slightly slower
+  than on your machine but perfectly usable.
+- **Only `app.py` runs in the Space** (check-in / check-out + self-service
+  registration). The Flask `face_api.py` registration API is not deployed here —
+  it is called by the CRM backend, so keep it running on your own server (or a
+  second Space) with `FACE_ATTENDANCE_URL` pointing at it. If you only use the
+  Space for check-in / check-out, no Flask API is needed at all.
