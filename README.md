@@ -4,17 +4,17 @@ short_description: Face-based check-in / check-out attendance for the CRM. Captu
 emoji: 👤
 colorFrom: red
 colorTo: red
-sdk: streamlit
-sdk_version: "1.52.1"
+sdk: gradio
+sdk_version: "6.23.1"
 app_file: app.py
 python_version: "3.11"
 pinned: false
 ---
 
-# Face Attendance System (Streamlit)
+# Face Attendance System (Gradio)
 
 This folder holds the face-attendance side of the CRM. Everything runs in a single
-**Streamlit app** (`app.py`) — registration, face check-in and check-out are all
+**Gradio app** (`app.py`) — registration, face check-in and check-out are all
 handled here, and registered faces are saved straight into the shared MongoDB
 database that the CRM uses.
 
@@ -22,29 +22,33 @@ database that the CRM uses.
 
 | File            | Purpose                                                        |
 |-----------------|----------------------------------------------------------------|
-| `app.py`        | Streamlit UI — Register face, check in / out with your face    |
+| `app.py`        | Gradio UI — Register face, check in / out with your face       |
 | `face_core.py`  | Shared helpers (models, DB, CRM calls)                         |
-| `autocapture/`  | Build-free Streamlit component — auto-captures ONE webcam photo (2 s after the camera is streaming) and returns it to Python |
+| `test.py`       | Anti-spoof classifier used before matching the face            |
 
 ## How it works
 
-1. **Registration happens in this app.** Open the app, type your CRM email (or open
-   it from the CRM dashboard / Users tab — your email is pre-filled), take or upload
-   a clear frontal photo, and click **Register my face**. The app detects the face,
-   computes the embedding with its built-in models and saves both the photo and the
-   embedding into the shared `employees` collection. The employee must already exist
-   in the CRM (same email).
-2. **Check-in / check-out happens here too.** The app opens the webcam and
-   automatically captures one photo (2-second countdown). The face itself drives
-   both actions: not checked in yet → the capture checks you in; already checked in →
-   tap **"Capture again to check out"** for a fresh capture. Attendance is recorded
-   **in the CRM only** (shown in the CRM dashboard's Attendance tab) via the backend
-   API — no face photo is stored when marking attendance.
-3. **The CRM reads the same database.** The Node.js backend queries the shared
+1. **Registration happens in the CRM dashboard.** The employee opens the **Attendance**
+   tab and takes / uploads a clear frontal photo right there (camera or file upload).
+   The admin can also do it from the **Users tab**. The backend saves the photo into
+   the shared `employees` collection marked as **pending** (no embedding yet — the
+   face models live here).
+2. **This app finalizes the registration.** The first time the employee opens this
+   app to check in, it finds their pending photo, computes the embedding with its
+   built-in models and marks the face as registered — so the registration form is
+   never needed in the Gradio app itself. (A self-service form is still available
+   here as a fallback for direct visits.)
+3. **Check-in / check-out happens here too.** The app opens the webcam and
+   automatically captures photos (streaming). The face itself drives both actions:
+   not checked in yet → a capture checks you in; already checked in → tap
+   **"Try again / Capture again"** for a fresh capture to check out. Attendance is
+   recorded **in the CRM only** (shown in the CRM dashboard's Attendance tab) via the
+   backend API — no face photo is stored when marking attendance.
+4. **The CRM reads the same database.** The Node.js backend queries the shared
    `employees` collection directly, so the "Registered" badges in the Users tab and
    the face-status check in the Attendance tab work with no extra service running.
 
-There is **no separate Flask API** anymore — just this Streamlit app.
+There is **no separate Flask API** anymore — just this Gradio app.
 
 ## Setup
 
@@ -68,25 +72,25 @@ There is **no separate Flask API** anymore — just this Streamlit app.
    cd ../backend && npm start
    ```
 
-5. **Start the Streamlit check-in app**:
+5. **Start the Gradio check-in app**:
    ```
-   streamlit run app.py
+   python app.py
    ```
-   Open http://localhost:8501.
+   Open http://localhost:7860.
 
 ## Usage
 
 1. **Employees must register their face before checking in.** The first time they
    open the CRM dashboard → **Attendance** tab, they see a **"Register your face to
-   check in"** panel with a button that opens this app. Check-in stays blocked until
-   the face is saved.
+   check in"** panel right there: take a photo with the webcam or upload one, then
+   click **Register my face**. Check-in stays blocked until the face is saved.
 2. Admins can also register a face for any employee from the CRM → **Users tab** →
-   click **Face** next to the employee — the modal opens this app pre-filled with the
-   employee's email. A green "Registered" badge appears once the face is saved.
-3. Once registered, the employee opens **Mark Attendance** and the photo is
-   **captured automatically**: the webcam starts, waits until it is actually
-   streaming, then takes one photo after a 2-second countdown — no button click
-   needed.
+   click **Face** next to the employee → upload a photo. A green "Registered" badge
+   appears once the face is saved (the photo is finalized by this app on the
+   employee's first check-in).
+3. Once registered, the employee opens this app (via **Check in with face**) and the
+   photo is **captured automatically** from the webcam stream — no button click
+   needed for check-in.
 4. The **Attendance History** shown in the CRM dashboard comes from the CRM's own
    attendance records.
 
@@ -95,18 +99,29 @@ There is **no separate Flask API** anymore — just this Streamlit app.
 - Registered face photos live **inside the shared MongoDB database** (`employees`
   collection in the same database the CRM uses) as BSON binary — nothing is kept on
   disk in this folder.
-- Registration checks use the **same database as the CRM**, so the Streamlit check-in
+- Registration checks use the **same database as the CRM**, so the Gradio check-in
   app and the CRM's "Registered" badge always agree.
 - Face registrations are tied to the employee's **email**. If an employee's CRM email
   ever changes, re-register their face from the Users tab.
 - The first registration can take a minute or two (the app loads the face models
   once); subsequent ones are instant.
 - On the Next.js Attendance tab there is a **"Check in with face"** button that opens
-  the Streamlit app (URL configurable via `NEXT_PUBLIC_FACE_ATTENDANCE_URL`).
+  the Gradio app (URL configurable via `NEXT_PUBLIC_FACE_ATTENDANCE_URL`, default
+  `http://localhost:7860`).
+- **Camera permission is asked by the browser, not by this app.** Browsers only
+  *remember* the "Allow" choice for `https://` origins (or `localhost`); on plain
+  `http://` they re-prompt on every page load, and they **block** the webcam
+  entirely on non-localhost IPs. So: employees should open `http://localhost:7860`
+  on the machine running the app, or the app should be served over **HTTPS**
+  (Hugging Face Spaces already is). Clicking **Allow** on the browser prompt is
+  required once — the camera feed then starts and photos are captured
+  automatically.
+- The app listens on `0.0.0.0`, so other machines on the LAN can open it too —
+  but remember the webcam will only work there if it is served over HTTPS.
 
 ## Deploy to Hugging Face Spaces
 
-This app is ready to run as a **Streamlit Space** on Hugging Face. The `README.md`
+This app is ready to run as a **Gradio Space** on Hugging Face. The `README.md`
 frontmatter above already configures the Space (SDK, entry file, theme colors).
 
 ### 1. Create the Space
@@ -114,7 +129,7 @@ frontmatter above already configures the Space (SDK, entry file, theme colors).
 1. Go to <https://huggingface.co/new-space> and pick:
    - **Space name**: e.g. `face-attendance`
    - **License**: whatever fits your project
-   - **SDK**: Streamlit
+   - **SDK**: Gradio
 2. Create the Space, then push this `attendance/` folder to it:
    ```
    cd attendance
@@ -157,7 +172,7 @@ Once the Space is live at `https://<your-username>-<space-name>.hf.space`, set
 ### Notes for Hugging Face
 
 - **Cold start**: the first page load after the Space sleeps takes a while —
-  Streamlit downloads the MTCNN + FaceNet weights (cached under `~/.cache/torch`)
+  Gradio downloads the MTCNN + FaceNet weights (cached under `~/.cache/torch`)
   and loads them on CPU. The Space then keeps them warm while it is running.
 - **CPU only**: the Space hardware has no GPU; recognition is slightly slower
   than on your machine but perfectly usable.

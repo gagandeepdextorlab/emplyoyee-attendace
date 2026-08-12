@@ -1,7 +1,7 @@
 # Shared core for the face-attendance system (attendance/ folder).
 #
 # Used by:
-#   * app.py  — the Streamlit check-in / check-out + registration UI
+#   * app.py  — the Gradio check-in / check-out + registration UI
 #
 # Environment variables (copy .env.example to .env):
 #   MONGO_URI             MongoDB connection string
@@ -92,7 +92,7 @@ def employees_col():
 
 def crm_user_by_email(email: str):
     """Look up an employee in the CRM's users collection (the same shared
-    database). Used by the Streamlit app to fetch the employee's name and id
+    database). Used by the Gradio app to fetch the employee's name and id
     when registering their face. Returns the raw Mongo document or None."""
     email = (email or "").strip().lower()
     if not email:
@@ -240,7 +240,7 @@ def crm_check_in(email: str, photo_hash: str = ""):
     photo_hash is the md5 of the captured photo. The CRM remembers it on the
     attendance record so the SAME photo can never be used to check out — this
     stops a single capture from marking both check-in and check-out when the
-    Streamlit app re-processes the photo after a session reconnect.
+    Gradio app re-processes the photo after a session reconnect.
     """
     try:
         r = requests.post(
