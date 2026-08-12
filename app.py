@@ -4,7 +4,6 @@ import os
 import hashlib
 import cv2
 import numpy as np
-import requests
 import streamlit as st
 import streamlit.components.v1 as components
 import base64
@@ -243,9 +242,10 @@ def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
 
 
 # --------------------------- FACE REGISTRATION ---------------------------
-# Register through the CRM: the photo is uploaded to the CRM backend (it keeps
-# the image and shares only a link with Python, which downloads it if it doesn't
-# already have a copy). The employee must already exist in the CRM (same email).
+# Registration happens HERE, inside the Streamlit app: the models are already
+# loaded, so the photo is processed locally (face detect -> embedding) and the
+# face is saved straight into the SHARED CRM database (employees collection).
+# No separate Python API is involved — the CRM backend reads the same DB.
 #
 # When the app is opened from the CRM's "Check in/out with face" buttons, the
 # current user's email + userId arrive as query params. We then look the user up
@@ -255,11 +255,72 @@ query = st.query_params
 crm_email = (query.get("email") or "").strip().lower()
 crm_user_id = str(query.get("userId") or "").strip()
 
+
+# --------------------------- PENDING REGISTRATIONS ---------------------------
+# Faces uploaded from the CRM dashboard (Attendance tab / Users tab) are saved
+# by the backend into the shared `employees` collection WITHOUT an embedding
+# (the face models live here). When this app opens for that employee, we pick
+# up the pending photo, compute its embedding and finalize the registration —
+# so the registration form never has to be shown in the Streamlit app itself.
+
+def finalize_pending_registration(doc):
+    """Compute the embedding for a pending face photo and save it. Returns
+    (ok: bool, message: str)."""
+    try:
+        image_bytes = bytes(doc.get("Image") or b"")
+        if not image_bytes:
+            return False, "The saved photo is empty."
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        frame_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if frame_bgr is None:
+            return False, "Could not read the saved photo."
+        pil_img = pil_from_bgr(frame_bgr)
+        faces_tensor = get_face_tensors_from_pil(pil_img)
+        embeddings = get_embeddings_from_faces(faces_tensor)
+        if not embeddings:
+            return False, "No face detected in the saved photo — please register again."
+        fc.employees_col().update_one(
+            {"_id": doc["_id"]},
+            {
+                "$set": {
+                    "Embedding": embeddings[0].tolist(),
+                    "Pending": False,
+                    "UpdatedAt": datetime.datetime.now(datetime.timezone.utc),
+                }
+            },
+        )
+        return True, "Face registration completed."
+    except Exception as e:
+        return False, f"Could not finish registration: {e}"
+
+
+# Find + finalize any pending registration for the employee opening this app.
+_pending_query = None
+if crm_email:
+    _pending_query = {"email": crm_email, "Pending": True}
+elif crm_user_id:
+    _pending_query = {"UserId": crm_user_id, "Pending": True}
+
+if _pending_query:
+    _pending_docs = list(fc.employees_col().find(_pending_query))
+    for _doc in _pending_docs:
+        _ok, _msg = finalize_pending_registration(_doc)
+        if not _ok:
+            st.markdown(
+                f'<div class="status-box" style="background:#FEE2E2; color:#991B1B;">❌ {_msg}</div>',
+                unsafe_allow_html=True,
+            )
+
+
+# A face counts as registered once its embedding exists.
+def _has_embedding(doc):
+    return bool(doc and doc.get("Embedding") is not None)
+
 crm_registered = False
 if crm_email:
-    crm_registered = fc.employees_col().find_one({"email": crm_email}) is not None
+    crm_registered = _has_embedding(fc.employees_col().find_one({"email": crm_email}))
 elif crm_user_id:
-    crm_registered = fc.employees_col().find_one({"UserId": crm_user_id}) is not None
+    crm_registered = _has_embedding(fc.employees_col().find_one({"UserId": crm_user_id}))
 
 if crm_registered:
     # Face already saved for this user — no registration form needed.
@@ -290,27 +351,62 @@ else:
                 st.error("Please provide your CRM email and take or choose a photo.")
             else:
                 try:
-                    # Camera captures are JPEG; uploaded files keep their own name/type.
-                    photo_name = getattr(reg_photo, "name", None) or "camera.jpg"
-                    photo_type = getattr(reg_photo, "type", None) or "image/jpeg"
-                    files = {"image": (photo_name, reg_photo.getvalue(), photo_type)}
-                    r = requests.post(
-                        f"{fc.CRM_API_URL}/api/attendance/face-register-shared",
-                        files=files,
-                        data={"email": reg_email},
-                        headers={"x-face-api-key": fc.CRM_FACE_API_KEY},
-                        timeout=120,
-                    )
-                    result = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-                    if r.status_code == 200:
-                        # Re-run the script so this user is now found as registered:
-                        # the form collapses and the green "already registered" box
-                        # appears immediately.
-                        st.rerun()
+                    # The photo is processed right here: decode -> detect the face
+                    # -> compute the embedding with the already-loaded models.
+                    file_bytes = reg_photo.getvalue()
+                    nparr = np.frombuffer(file_bytes, np.uint8)
+                    frame_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                    if frame_bgr is None:
+                        st.error("❌ Could not read the image. Please try another photo.")
                     else:
-                        st.error(f"❌ {result.get('message') or 'Registration failed (HTTP ' + str(r.status_code) + ')'}")
+                        pil_img = pil_from_bgr(frame_bgr)
+                        boxes, _ = mtcnn.detect(pil_img)
+                        if boxes is None or len(boxes) == 0:
+                            st.error("❌ No face detected in the photo. Please use a clear frontal photo.")
+                        else:
+                            faces_tensor = get_face_tensors_from_pil(pil_img)
+                            embeddings = get_embeddings_from_faces(faces_tensor)
+                            if not embeddings:
+                                st.error("❌ Could not compute a face embedding from this photo.")
+                            else:
+                                # The employee must already exist in the CRM (same email).
+                                # We read the CRM users collection from the shared DB to
+                                # get their name + ids for the face record.
+                                user_doc = fc.crm_user_by_email(reg_email)
+                                if user_doc is None:
+                                    st.error(
+                                        f"❌ No CRM employee found with email {reg_email}. "
+                                        "Ask your admin to create your account first."
+                                    )
+                                else:
+                                    # Best-effort workspace context (company doc) so the
+                                    # face record links back to the right workspace.
+                                    company_id = ""
+                                    try:
+                                        company = fc.get_db()["companies"].find_one(
+                                            {"createdBy": user_doc.get("createdBy")}
+                                        )
+                                        if company:
+                                            company_id = str(company["_id"])
+                                    except Exception:
+                                        pass
+                                    fc.register_employee(
+                                        reg_email,
+                                        user_doc.get("name") or "",
+                                        embeddings[0],
+                                        file_bytes,
+                                        company_id=company_id,
+                                        user_id=str(user_doc.get("_id") or ""),
+                                        employee_id=user_doc.get("employeeId") or "",
+                                        created_by_id=str(user_doc.get("createdBy") or ""),
+                                        admin_id=str(user_doc.get("createdBy") or ""),
+                                    )
+                                    # Re-run the script so this user is now found as
+                                    # registered: the form collapses and the green
+                                    # "already registered" box appears immediately.
+                                    st.rerun()
                 except Exception as e:
-                    st.error(f"❌ Could not reach the CRM backend: {e}")
+                    st.error(f"❌ Registration failed: {e}")
 
 st.divider()
 

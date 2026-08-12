@@ -1,19 +1,18 @@
 # Shared core for the face-attendance system (attendance/ folder).
 #
 # Used by:
-#   * app.py       — the Streamlit check-in / check-out UI
-#   * face_api.py  — the Flask API that receives face registrations from the CRM
+#   * app.py  — the Streamlit check-in / check-out + registration UI
 #
 # Environment variables (copy .env.example to .env):
 #   MONGO_URI             MongoDB connection string
-#   DB_NAME               Database (shared with the CRM — complete_crm)
+#   DB_NAME               Database (shared with the CRM — must match the
+#                         database the backend uses, so the CRM can read
+#                         registered faces directly)
 #   CRM_API_URL           URL of the Node.js backend (default http://localhost:5000)
 #   CRM_FACE_API_KEY      Shared secret — must match FACE_ATTENDANCE_API_KEY
 #                         in backend/.env
-#   FACE_API_PORT         Port for the Flask API (default 5001)
 
 import os
-import re
 import uuid
 import datetime
 
@@ -36,7 +35,6 @@ DB_NAME = os.getenv("DB_NAME", "attendance_system")
 
 CRM_API_URL = os.getenv("CRM_API_URL", "http://localhost:5000").rstrip("/")
 CRM_FACE_API_KEY = os.getenv("CRM_FACE_API_KEY", "")
-FACE_API_PORT = int(os.getenv("FACE_API_PORT", "5001"))
 
 SIMILARITY_THRESHOLD = 0.6
 
@@ -80,7 +78,7 @@ def _migrate_once():
 
 
 def get_db():
-    """Lazy MongoDB client + database (shared by Streamlit and Flask)."""
+    """Lazy MongoDB client + database (shared with the CRM)."""
     global _client
     if _client is None:
         _client = MongoClient(MONGO_URI)
@@ -90,6 +88,16 @@ def get_db():
 
 def employees_col():
     return get_db()["employees"]
+
+
+def crm_user_by_email(email: str):
+    """Look up an employee in the CRM's users collection (the same shared
+    database). Used by the Streamlit app to fetch the employee's name and id
+    when registering their face. Returns the raw Mongo document or None."""
+    email = (email or "").strip().lower()
+    if not email:
+        return None
+    return get_db()["users"].find_one({"email": email})
 
 
 # --------------------------- MODELS (loaded lazily) ---------------------------
@@ -144,21 +152,6 @@ def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
     return 1 - (np.dot(a, b) / denom) if denom > 0 else 1.0
 
 
-def valid_email(email: str) -> bool:
-    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email or ""))
-
-
-def fmt_crm_time(value):
-    """Format a CRM ISO timestamp as a friendly local time, e.g. 09:30 AM."""
-    if not value:
-        return "—"
-    try:
-        dt = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return dt.astimezone().strftime("%I:%M %p")
-    except Exception:
-        return str(value)[:19]
-
-
 # --------------------------- DB HELPERS (Python side) ---------------------------
 def load_all_employees():
     docs = list(employees_col().find({}))
@@ -176,37 +169,6 @@ def load_all_employees():
         except Exception:
             continue
     return employees
-
-
-def employee_image_bytes(email: str):
-    """The registration photo stored inside the employee's MongoDB document
-    (BSON binary), or None when the employee has no registered face. The image
-    lives in the same database as the CRM, so nothing is kept on disk."""
-    doc = employees_col().find_one({"email": email.lower()}, {"Image": 1})
-    img = doc.get("Image") if doc else None
-    return bytes(img) if img else None
-
-
-def crm_image_changed(image_url: str, stored_bytes: bytes) -> bool:
-    """Best-effort check: does the CRM copy differ from the copy stored in the
-    database?
-
-    Compares the HTTP Content-Length reported by the CRM with the size of the
-    stored image bytes. Returns True ("changed") when the comparison can't be
-    made, so callers fall back to downloading — that keeps things safe rather
-    than reusing a stale photo.
-    """
-    try:
-        if not stored_bytes:
-            return True
-        r = requests.head(image_url, timeout=15)
-        if r.status_code == 200:
-            remote_size = r.headers.get("Content-Length")
-            if remote_size:
-                return int(remote_size) != len(stored_bytes)
-        return True
-    except Exception:
-        return True
 
 
 def register_employee(
@@ -249,15 +211,6 @@ def register_employee(
         upsert=True,
     )
     return email.lower()
-
-
-def registered_emails():
-    """Emails that have a registered face (used by the CRM to show status)."""
-    return [
-        d.get("email")
-        for d in employees_col().find({"email": {"$ne": ""}}, {"email": 1})
-        if d.get("email")
-    ]
 
 
 # --------------------------- CRM HELPERS (Node.js backend) ---------------------------
