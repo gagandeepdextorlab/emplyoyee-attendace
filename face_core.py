@@ -1,7 +1,8 @@
 # Shared core for the face-attendance system (attendance/ folder).
 #
 # Used by:
-#   * app.py  — the Gradio check-in / check-out + registration UI
+#   * app.py       — the Streamlit check-in / check-out + registration UI
+#   * face_api.py  — the Flask API that receives face registrations from the CRM
 #
 # Environment variables (copy .env.example to .env):
 #   MONGO_URI             MongoDB connection string
@@ -11,8 +12,10 @@
 #   CRM_API_URL           URL of the Node.js backend (default http://localhost:5000)
 #   CRM_FACE_API_KEY      Shared secret — must match FACE_ATTENDANCE_API_KEY
 #                         in backend/.env
+#   FACE_API_PORT         Port for the Flask API (default 5001)
 
 import os
+import re
 import uuid
 import datetime
 
@@ -35,6 +38,7 @@ DB_NAME = os.getenv("DB_NAME", "attendance_system")
 
 CRM_API_URL = os.getenv("CRM_API_URL", "http://localhost:5000").rstrip("/")
 CRM_FACE_API_KEY = os.getenv("CRM_FACE_API_KEY", "")
+FACE_API_PORT = int(os.getenv("FACE_API_PORT", "5001"))
 
 SIMILARITY_THRESHOLD = 0.6
 
@@ -92,7 +96,7 @@ def employees_col():
 
 def crm_user_by_email(email: str):
     """Look up an employee in the CRM's users collection (the same shared
-    database). Used by the Gradio app to fetch the employee's name and id
+    database). Used by the Streamlit app to fetch the employee's name and id
     when registering their face. Returns the raw Mongo document or None."""
     email = (email or "").strip().lower()
     if not email:
@@ -153,6 +157,51 @@ def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
 
 
 # --------------------------- DB HELPERS (Python side) ---------------------------
+def valid_email(email: str) -> bool:
+    """Loose check that an email looks like ``x@y.zz``."""
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email or ""))
+
+
+def employee_image_bytes(email: str):
+    """The registration photo stored inside the employee's MongoDB document
+    (BSON binary), or None when the employee has no registered face. The image
+    lives in the same database as the CRM, so nothing is kept on disk."""
+    doc = employees_col().find_one({"email": (email or "").lower()}, {"Image": 1})
+    img = doc.get("Image") if doc else None
+    return bytes(img) if img else None
+
+
+def crm_image_changed(image_url: str, stored_bytes: bytes) -> bool:
+    """Best-effort check: does the CRM copy differ from the copy stored in the
+    database?
+
+    Compares the HTTP Content-Length reported by the CRM with the size of the
+    stored image bytes. Returns True ("changed") when the comparison can't be
+    made, so callers fall back to downloading — that keeps things safe rather
+    than reusing a stale photo.
+    """
+    try:
+        if not stored_bytes:
+            return True
+        r = requests.head(image_url, timeout=15)
+        if r.status_code == 200:
+            remote_size = r.headers.get("Content-Length")
+            if remote_size:
+                return int(remote_size) != len(stored_bytes)
+        return True
+    except Exception:
+        return True
+
+
+def registered_emails():
+    """Emails that have a registered face (used by the CRM to show status)."""
+    return [
+        d.get("email")
+        for d in employees_col().find({"email": {"$ne": ""}}, {"email": 1})
+        if d.get("email")
+    ]
+
+
 def load_all_employees():
     docs = list(employees_col().find({}))
     employees = []
@@ -240,7 +289,7 @@ def crm_check_in(email: str, photo_hash: str = ""):
     photo_hash is the md5 of the captured photo. The CRM remembers it on the
     attendance record so the SAME photo can never be used to check out — this
     stops a single capture from marking both check-in and check-out when the
-    Gradio app re-processes the photo after a session reconnect.
+    Streamlit app re-processes the photo after a session reconnect.
     """
     try:
         r = requests.post(
