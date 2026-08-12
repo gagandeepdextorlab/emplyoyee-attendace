@@ -6,6 +6,7 @@
 # via `import face_core as fc` and `from test import test`.
 
 import os
+import time
 import hashlib
 import datetime
 
@@ -24,6 +25,10 @@ load_dotenv()
 MONGO_URI = os.getenv("MONGO_URI")
 DB_NAME = os.getenv("DB_NAME", "attendance_system")
 SIMILARITY_THRESHOLD = 0.6
+
+# Minimum gap (seconds) between two auto-capture attempts while streaming,
+# so we don't run detection/embedding/anti-spoof on every single frame.
+STREAM_MIN_INTERVAL = 1.5
 
 COLOR_PRIMARY = "#DC2626"
 COLOR_PRIMARY_HOVER = "#B91C1C"
@@ -188,21 +193,32 @@ def do_register(email, image, redirect_url):
 
 
 # --------------------------- CHECK-IN / CHECK-OUT PIPELINE ---------------------------
-def process_capture(image_path, attendance_done):
+def process_capture(image_path, attendance_done, last_attempt_ts):
     """
     Runs face detect -> anti-spoof -> match -> CRM check-in/out.
-    `image_path` is a filepath from gr.Image(sources=["webcam"], type="filepath").
+    `image_path` is a filepath from the webcam component (streaming or
+    manual capture — both feed this same function).
     `attendance_done` is a gr.State bool guarding against double-processing
     once attendance has already been marked for this session.
-    Returns (status_html, attendance_done, show_retry_button)
+    `last_attempt_ts` throttles how often we run the (expensive) pipeline
+    while frames are streaming in continuously.
+    Returns (status_html, attendance_done, show_retry_button, last_attempt_ts)
     """
+    now = time.monotonic()
+
     if attendance_done:
         # Already completed this round — ignore further frames so we don't
         # accidentally check the employee back out on the next auto-frame.
-        return gr.update(), attendance_done, gr.update(visible=False)
+        return gr.update(), attendance_done, gr.update(visible=False), last_attempt_ts
 
     if image_path is None:
-        return status_html("🧍 Look at the camera — capturing…", "info"), attendance_done, gr.update(visible=False)
+        return status_html("🧍 Waiting for camera…", "info"), attendance_done, gr.update(visible=False), last_attempt_ts
+
+    # Throttle: while streaming, only run the full pipeline every
+    # STREAM_MIN_INTERVAL seconds so we don't hammer the models on every frame.
+    if last_attempt_ts is not None and (now - last_attempt_ts) < STREAM_MIN_INTERVAL:
+        return gr.update(), attendance_done, gr.update(visible=False), last_attempt_ts
+    last_attempt_ts = now
 
     with open(image_path, "rb") as f:
         file_bytes = f.read()
@@ -211,26 +227,26 @@ def process_capture(image_path, attendance_done):
     nparr = np.frombuffer(file_bytes, np.uint8)
     frame_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
     if frame_bgr is None:
-        return status_html("❌ Invalid image captured.", "err"), attendance_done, gr.update(visible=True)
+        return status_html("❌ Invalid image captured.", "err"), attendance_done, gr.update(visible=True), last_attempt_ts
     pil_img = fc.pil_from_bgr(frame_bgr)
 
     boxes, _ = _mtcnn.detect(pil_img)
     if boxes is None or len(boxes) == 0:
-        return status_html("❌ No face detected. Please try again.", "err"), attendance_done, gr.update(visible=True)
+        return status_html("🧍 Look at the camera — no face detected yet…", "info"), attendance_done, gr.update(visible=False), last_attempt_ts
 
     x1, y1, x2, y2 = map(int, boxes[0])
     crop = frame_bgr[y1:y2, x1:x2]
     if crop.size == 0:
-        return status_html("❌ Invalid face crop. Try again.", "err"), attendance_done, gr.update(visible=True)
+        return status_html("❌ Invalid face crop. Try again.", "err"), attendance_done, gr.update(visible=True), last_attempt_ts
 
     try:
         # 0 = fake/spoof, 1 = real, 2 = unknown
         spoof_label = test(crop, "./resources/anti_spoof_models", _device)
     except Exception as e:
-        return status_html(f"⚠️ Verification error: {e}", "err"), attendance_done, gr.update(visible=True)
+        return status_html(f"⚠️ Verification error: {e}", "err"), attendance_done, gr.update(visible=True), last_attempt_ts
 
     if spoof_label == 0:
-        return status_html("⚠️ Potential spoof detected — please use a real face photo.", "err"), attendance_done, gr.update(visible=True)
+        return status_html("⚠️ Potential spoof detected — please use a real face photo.", "err"), attendance_done, gr.update(visible=True), last_attempt_ts
 
     prefix = ""
     if spoof_label == 2:
@@ -241,12 +257,12 @@ def process_capture(image_path, attendance_done):
     faces_tensor = fc.get_face_tensors_from_pil(pil_img)
     embeddings = fc.get_embeddings_from_faces(faces_tensor)
     if not embeddings:
-        return prefix + status_html("❌ Failed to process face embedding.", "err"), attendance_done, gr.update(visible=True)
+        return prefix + status_html("❌ Failed to process face embedding.", "err"), attendance_done, gr.update(visible=True), last_attempt_ts
 
     face_emb = embeddings[0]
     employees = fc.load_all_employees()
     if not employees:
-        return prefix + status_html("No employees registered yet.", "warn"), attendance_done, gr.update(visible=True)
+        return prefix + status_html("No employees registered yet.", "warn"), attendance_done, gr.update(visible=True), last_attempt_ts
 
     best_match, best_dist = None, 1.0
     for s in employees:
@@ -255,7 +271,7 @@ def process_capture(image_path, attendance_done):
             best_dist, best_match = dist, s
 
     if not (best_match and best_dist < SIMILARITY_THRESHOLD):
-        return prefix + status_html("❓ Face recognized but no matching registered employee found.", "warn"), attendance_done, gr.update(visible=True)
+        return prefix + status_html("❓ Face recognized but no matching registered employee found.", "warn"), attendance_done, gr.update(visible=True), last_attempt_ts
 
     emp_email = best_match.get("email", "")
     emp_name = best_match.get("Name", "")
@@ -266,28 +282,29 @@ def process_capture(image_path, attendance_done):
 
     if checked_in and checked_out:
         msg = prefix + status_html(f"✅ Attendance complete today for <strong>{emp_name}</strong>.", "info")
-        return msg, True, gr.update(visible=False)
+        return msg, True, gr.update(visible=False), last_attempt_ts
 
     action = fc.crm_check_out if checked_in else fc.crm_check_in
     code, msg = action(emp_email, photo_hash)
     ts = datetime.datetime.now().strftime("%I:%M %p")
     if code in (200, 201):
         out = prefix + status_html(f"✅ {msg}<br><strong>{emp_name}</strong><br>{ts}", "ok")
-        return out, True, gr.update(visible=False)
+        return out, True, gr.update(visible=False), last_attempt_ts
     else:
         out = prefix + status_html(f"❌ {msg}", "err")
-        return out, attendance_done, gr.update(visible=True)
+        return out, attendance_done, gr.update(visible=True), last_attempt_ts
 
 
 def reset_capture():
     """Used by the 'Try again / Capture again' button to clear state."""
-    return None, status_html("🧍 Ready — look at the camera.", "info"), False, gr.update(visible=False)
+    return None, status_html("🧍 Ready — look at the camera.", "info"), False, gr.update(visible=False), None
 
 
 # --------------------------- APP LAYOUT ---------------------------
 with gr.Blocks(css=CUSTOM_CSS, title="Mark Attendance") as demo:
     attendance_done_state = gr.State(False)
     redirect_url_state = gr.State("")
+    last_attempt_state = gr.State(None)  # monotonic ts of last processed frame
 
     gr.HTML('<div id="main-header"><h1>Mark Your Attendance</h1></div>')
 
@@ -300,20 +317,78 @@ with gr.Blocks(css=CUSTOM_CSS, title="Mark Attendance") as demo:
     gr.HTML("<hr/>")
 
     back_link = gr.HTML(visible=False)
+    # Live webcam feed, streaming. As soon as the camera is available and
+    # sending frames, `cam_image.stream(...)` below fires automatically —
+    # no button press needed to mark attendance.
     cam_image = gr.Image(
-        label="Look at the camera",
+        label="Look at the camera — attendance is captured automatically",
         sources=["webcam"],
-        streaming=True,
         type="filepath",
+        streaming=True,
     )
     capture_status = gr.HTML(
         status_html(
-            "📷 When the browser asks for camera access, click <strong>Allow</strong>. "
-            "Once the camera feed appears, your photo is captured automatically — no button needed.",
+            "📷 Starting camera… attendance will be captured automatically once your face is detected.",
             "info",
         )
     )
-    retry_btn = gr.Button("🔄 Try again / Capture again", elem_id="capture-btn", visible=False)
+    # Manual button kept as a fallback for browsers/setups where streaming
+    # doesn't kick in — not required for normal use.
+    capture_btn = gr.Button("📸 Capture photo manually", elem_id="capture-btn", variant="secondary")
+    retry_btn = gr.Button("🔄 Try again / Capture again", visible=False)
+
+    # --- Auto-start the webcam on the first click anywhere on the page. ---
+    # Browsers require a user gesture before getUserMedia, and Gradio 6 renders
+    # the camera start control as <button aria-label="Capture from camera">
+    # inside each webcam area. This handler forwards the very first click
+    # (anywhere) to that button so the camera starts right away — the only
+    # thing left for the user is the browser's own Allow prompt.
+    gr.HTML(
+        """<script>
+        (function () {
+          if (window.__gradioWebcamAutoStarted) return;
+          window.__gradioWebcamAutoStarted = true;
+          var started = false;
+          function clickWebcamButton() {
+            var btn = null;
+            var sels = [
+              'button[aria-label="Capture from camera"].selected',
+              'button[aria-label="Capture from camera"]',
+              'button[data-testid="webcam"]',
+              '[data-testid="webcam"]',
+              'button[aria-label="Capture from webcam"]',
+            ];
+            for (var i = 0; i < sels.length && !btn; i++) {
+              try { btn = document.querySelector(sels[i]); } catch (e) {}
+            }
+            if (!btn) {
+              var els = document.querySelectorAll('button');
+              for (var j = 0; j < els.length && !btn; j++) {
+                var t = (els[j].textContent || '').toLowerCase();
+                if (t.indexOf('webcam') !== -1 || t.indexOf('camera') !== -1) {
+                  btn = els[j];
+                }
+              }
+            }
+            if (btn && !started) {
+              started = true;
+              btn.click();
+            }
+          }
+          function onFirstInteraction() {
+            clickWebcamButton();
+            // Also try a moment later in case the button appears after load.
+            setTimeout(clickWebcamButton, 500);
+            document.removeEventListener('pointerdown', onFirstInteraction);
+            document.removeEventListener('keydown', onFirstInteraction);
+            document.removeEventListener('touchstart', onFirstInteraction);
+          }
+          document.addEventListener('pointerdown', onFirstInteraction);
+          document.addEventListener('keydown', onFirstInteraction);
+          document.addEventListener('touchstart', onFirstInteraction);
+        })();
+        </script>"""
+    )
 
     # --- Registration wiring ---
     reg_btn.click(
@@ -322,22 +397,30 @@ with gr.Blocks(css=CUSTOM_CSS, title="Mark Attendance") as demo:
         outputs=[reg_status, reg_accordion],
     )
 
-    # --- Auto check-in/out wiring ---
-    # `streaming=True` fires `.stream()` on every webcam frame; we throttle
-    # inside process_capture via attendance_done_state so a match is only
-    # acted on once per round.
+    # --- Auto check-in/out wiring (streaming) ---
+    # Fires repeatedly as the browser streams webcam frames. process_capture
+    # throttles itself (STREAM_MIN_INTERVAL) and stops once attendance_done
+    # is True, so this is safe to leave running.
     cam_image.stream(
         fn=process_capture,
-        inputs=[cam_image, attendance_done_state],
-        outputs=[capture_status, attendance_done_state, retry_btn],
+        inputs=[cam_image, attendance_done_state, last_attempt_state],
+        outputs=[capture_status, attendance_done_state, retry_btn, last_attempt_state],
         show_progress="hidden",
-        stream_every=1.0,  # one frame per second is plenty for MTCNN + anti-spoof
+        stream_every=0.5,
+    )
+
+    # --- Manual fallback: one click = one photo = one attempt. ---
+    capture_btn.click(
+        fn=process_capture,
+        inputs=[cam_image, attendance_done_state, last_attempt_state],
+        outputs=[capture_status, attendance_done_state, retry_btn, last_attempt_state],
+        show_progress="minimal",
     )
 
     retry_btn.click(
         fn=reset_capture,
         inputs=[],
-        outputs=[cam_image, capture_status, attendance_done_state, retry_btn],
+        outputs=[cam_image, capture_status, attendance_done_state, retry_btn, last_attempt_state],
     )
 
     # --- Read query params (email / userId / redirect) on load ---
